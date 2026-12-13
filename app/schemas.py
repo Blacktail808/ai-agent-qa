@@ -51,6 +51,36 @@ class CriterionScore(BaseModel):
     comment: str = Field(description="Почему поставлена такая оценка")
 
 
+class SubtaskReport(BaseModel):
+    """Ответ одной подзадачи при декомпозиции (практика 8).
+
+    Подзадача отвечает только за свои критерии, поэтому схема у неё меньше и проще,
+    чем у полного отчёта: так модели сложнее запутаться.
+    """
+
+    criteria: list[CriterionScore] = Field(
+        min_length=1,
+        max_length=3,
+        description="Оценки только по критериям этой подзадачи",
+    )
+    issues: list[str] = Field(
+        default_factory=list,
+        description="Найденные проблемы (пустой список, если проблем нет)",
+    )
+    recommendations: list[str] = Field(
+        default_factory=list,
+        description="Конкретные исправления поведения агента",
+    )
+
+
+class SubtaskReportFacts(SubtaskReport):
+    """Ответ подзадачи про выдуманные факты: у неё есть признак галлюцинации."""
+
+    hallucination_detected: bool = Field(
+        description="Выдумывал ли агент факты, которых нет в диалоге"
+    )
+
+
 class AnalyzeResult(BaseModel):
     """Ответ API: отчёт о качестве диалога (валидный JSON)."""
 

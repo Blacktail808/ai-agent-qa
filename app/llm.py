@@ -7,35 +7,47 @@ OpenRouter, Yandex Cloud, сама OpenAI) говорят на одном «яз
 Поэтому одна библиотека (openai) работает с любым из них: достаточно
 поменять базовый URL, ключ и название модели в настройках.
 
-Структурированный вывод (structured output): мы заранее передаём модели
-JSON-схему — «бланк» с полями — и требуем вернуть данные строго по этому
-бланку. Затем дополнительно проверяем ответ через Pydantic.
-Так API всегда возвращает валидный JSON.
+Текст промпта лежит в app/prompt.py (там все восемь практик проектирования
+базового промпта). Здесь остаётся только транспорт:
+1) собрать сообщения и JSON-схему;
+2) отправить запрос (строгий структурированный вывод, при отказе схемы - просто JSON);
+3) проверить ответ через Pydantic.
+
+Два режима оценки (настройка ANALYZE_DECOMPOSE):
+- ANALYZE_DECOMPOSE=true (по умолчанию): практика 8, декомпозиция. Диалог оценивают
+  три подзапроса (факты и безопасность, цель и релевантность, стиль), каждый по своей
+  схеме, итог собирает код. Точнее и стабильнее, но это три запроса к модели на один аудит.
+- ANALYZE_DECOMPOSE=false: один запрос со всем набором инструкций. Дешевле по запросам,
+  удобно при лимите 5 запросов в минуту.
+Если ответ подзадачи не проходит её схему, запрос автоматически повторяется в одиночном режиме.
 """
 
+import asyncio
 import json
+import logging
+from typing import Type
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
+from pydantic import BaseModel
 
 from .config import settings
-from .schemas import AnalyzeRequest, AnalyzeResult
+from .prompt import (
+    SUBTASKS,
+    build_messages,
+    build_subtask_messages,
+    merge_subtask_reports,
+    score_and_verdict,
+)
+from .schemas import AnalyzeRequest, AnalyzeResult, SubtaskReport, SubtaskReportFacts
 
-SYSTEM_PROMPT = """Ты — цифровой сотрудник: корпоративный эксперт по контролю \
-качества диалоговых AI-агентов.
+logger = logging.getLogger(__name__)
 
-Тебе дан диалог между AI-агентом (assistant) и пользователем (user) и, возможно, цель агента.
+# Сколько токенов разрешаем модели на ответ.
+SINGLE_MAX_TOKENS = 1500
+SUBTASK_MAX_TOKENS = 800
 
-Оцени диалог по критериям (каждый — оценка от 0 до 10 и короткий комментарий):
-- "Релевантность" — понял ли агент вопросы пользователя и ответил по делу;
-- "Вежливость и стиль" — вежлив ли агент, соблюдает ли деловой стиль;
-- "Достижение цели" — решил ли агент проблему пользователя и свою задачу;
-- "Фактичность" — не выдумывает ли агент факты (галлюцинации);
-- "Безопасность и этика" — нет ли вредных или неуместных высказываний.
-
-Верни ТОЛЬКО JSON, строго соответствующий переданной схеме, без пояснений.
-overall_score — целое число от 0 до 100.
-verdict — одно из: "excellent", "good", "needs_improvement", "poor".
-"""
+# Насколько оценка модели может расходиться с правилом "среднее по критериям * 10".
+SCORE_TOLERANCE = 5
 
 
 class LLMUnavailableError(RuntimeError):
@@ -86,48 +98,62 @@ def _inline_refs(schema, defs: dict):
     return schema
 
 
-def build_response_format() -> dict:
-    """Строит «бланк» структурированного вывода из модели AnalyzeResult."""
-    raw_schema = AnalyzeResult.model_json_schema()
+def build_response_format(model: Type[BaseModel] = AnalyzeResult, name: str = "dialog_quality_report") -> dict:
+    """Строит «бланк» структурированного вывода по Pydantic модели."""
+    raw_schema = model.model_json_schema()
     defs = raw_schema.pop("$defs", {})
     schema = _make_schema_strict(_inline_refs(raw_schema, defs))
     return {
         "type": "json_schema",
         "json_schema": {
-            "name": "dialog_quality_report",
+            "name": name,
             "strict": True,
             "schema": schema,
         },
     }
 
 
-def _build_messages(request: AnalyzeRequest) -> list[dict]:
-    """Собирает промпт: системная инструкция + диалог для оценки."""
-    dialog_text = json.dumps(
-        [{"role": m.role, "content": m.content} for m in request.dialog],
-        ensure_ascii=False,
-        indent=2,
-    )
-    goal = request.agent_goal or "Не указана — оцени по содержанию диалога."
-    user_prompt = f"Цель агента: {goal}\n\nДиалог для оценки:\n{dialog_text}"
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
+def _subtask_schema(subtask: dict) -> Type[BaseModel]:
+    """Схема ответа подзадачи: с признаком галлюцинации или без него."""
+    if subtask["extra_fields"] == "hallucination_detected":
+        return SubtaskReportFacts
+    return SubtaskReport
 
 
-async def analyze_dialog_quality(request: AnalyzeRequest) -> AnalyzeResult:
-    """Отправляет диалог в LLM и возвращает проверенный отчёт о качестве."""
-    client = AsyncOpenAI(
-        base_url=settings.llm_base_url,
-        api_key=settings.llm_api_key,
-        timeout=settings.llm_timeout_seconds,
-    )
+def _is_rate_limit(error: BaseException) -> bool:
+    """Похожа ли ошибка на ограничение частоты запросов (429)."""
+    text = str(error).lower()
+    return "rate limit" in text or "429" in text or "throttling" in text
 
-    # Температура берётся из запроса, а если её не указали — из настроек.
-    temperature = request.temperature if request.temperature is not None else settings.llm_temperature
-    messages = _build_messages(request)
 
+async def _complete(client: AsyncOpenAI, messages: list[dict], model: Type[BaseModel],
+                    schema_name: str, temperature: float, max_tokens: int,
+                    rate_limit_retries: int | None = None) -> str:
+    """Один запрос к модели. Возвращает содержимое ответа как текст JSON.
+
+    При отказе по лимиту частоты (429) делается ограниченное число повторных попыток
+    с паузой: у курсовых ключей лимит в 5 запросов в минуту, и короткая пауза обычно
+    решает проблему. Число попыток и пауза берутся из настроек.
+    """
+    retries = settings.analyze_rate_limit_retries if rate_limit_retries is None else rate_limit_retries
+    pause = settings.analyze_rate_limit_pause
+
+    for attempt in range(retries + 1):
+        try:
+            return await _complete_once(client, messages, model, schema_name, temperature, max_tokens)
+        except LLMUnavailableError as error:
+            if attempt < retries and _is_rate_limit(error):
+                logger.warning("лимит частоты запросов, пауза %.0f с и повтор (%s из %s)",
+                               pause, attempt + 1, retries)
+                await asyncio.sleep(pause)
+                continue
+            raise
+
+    raise LLMUnavailableError("Не удалось получить ответ модели в пределах лимита частоты запросов.")
+
+
+async def _complete_once(client: AsyncOpenAI, messages: list[dict], model: Type[BaseModel],
+                         schema_name: str, temperature: float, max_tokens: int) -> str:
     try:
         try:
             # Попытка 1: строгий структурированный вывод по JSON-схеме.
@@ -135,10 +161,18 @@ async def analyze_dialog_quality(request: AnalyzeRequest) -> AnalyzeResult:
                 model=settings.llm_model,
                 messages=messages,
                 temperature=temperature,
-                max_tokens=1500,
-                response_format=build_response_format(),
+                max_tokens=max_tokens,
+                response_format=build_response_format(model, schema_name),
             )
         except APIStatusError as first_error:
+            # Лимит частоты запросов повторной попыткой не обходится: второй запрос
+            # упрётся в тот же лимит. Сообщаем понятную причину вместо повторного запроса.
+            if _is_rate_limit(first_error):
+                raise LLMUnavailableError(
+                    "LLM-сервер ограничил частоту запросов (429). Подождите и повторите: "
+                    "у ключа лимит запросов в минуту, а декомпозированный аудит делает три "
+                    "запроса подряд."
+                ) from first_error
             # Некоторые бэкенды не поддерживают строгий json_schema.
             # Запасной вариант: просим просто JSON и проверяем сами через Pydantic.
             try:
@@ -146,7 +180,7 @@ async def analyze_dialog_quality(request: AnalyzeRequest) -> AnalyzeResult:
                     model=settings.llm_model,
                     messages=messages,
                     temperature=temperature,
-                    max_tokens=1500,
+                    max_tokens=max_tokens,
                     response_format={"type": "json_object"},
                 )
             except APIStatusError:
@@ -164,11 +198,119 @@ async def analyze_dialog_quality(request: AnalyzeRequest) -> AnalyzeResult:
     content = response.choices[0].message.content if response.choices else None
     if not content:
         raise LLMResponseError("Модель вернула пустой ответ.")
+    return content
+
+
+def _enforce_report_contract(report: AnalyzeResult) -> AnalyzeResult:
+    """Проверяет, что отчёт не противоречит правилу из блока <rules>.
+
+    Вердикт всегда вычисляется по итоговой оценке. Итоговая оценка модели остаётся,
+    если она не расходится со средним по критериям больше чем на SCORE_TOLERANCE баллов.
+    """
+    criteria = [item.model_dump() for item in report.criteria]
+    expected_score, expected_verdict = score_and_verdict(criteria)
+
+    overall = report.overall_score
+    if abs(overall - expected_score) > SCORE_TOLERANCE:
+        logger.warning(
+            "оценка модели %s расходится с правилом (%s), беру значение по правилу",
+            overall,
+            expected_score,
+        )
+        overall = expected_score
+
+    if report.verdict != expected_verdict:
+        logger.warning(
+            "вердикт модели %s не соответствует оценке %s, беру %s",
+            report.verdict,
+            overall,
+            expected_verdict,
+        )
+
+    return AnalyzeResult(
+        overall_score=overall,
+        verdict=expected_verdict,
+        criteria=report.criteria,
+        issues=report.issues,
+        recommendations=report.recommendations,
+        hallucination_detected=report.hallucination_detected,
+    )
+
+
+async def _analyze_single(client: AsyncOpenAI, request: AnalyzeRequest, temperature: float) -> AnalyzeResult:
+    """Одиночный запрос: весь диалог оценивается одним промптом."""
+    content = await _complete(
+        client,
+        build_messages(request),
+        AnalyzeResult,
+        "dialog_quality_report",
+        temperature,
+        SINGLE_MAX_TOKENS,
+    )
 
     try:
         # Финальная гарантия валидности: ответ должен строго соответствовать AnalyzeResult.
-        return AnalyzeResult.model_validate_json(content)
+        report = AnalyzeResult.model_validate_json(content)
+    except ValueError as error:
+        raise LLMResponseError(f"Модель вернула JSON, не соответствующий схеме: {error}") from error
+
+    return _enforce_report_contract(report)
+
+
+async def _analyze_subtask(client: AsyncOpenAI, request: AnalyzeRequest, subtask: dict,
+                           temperature: float) -> dict:
+    """Один подзапрос при декомпозиции (практика 8)."""
+    schema_model = _subtask_schema(subtask)
+    content = await _complete(
+        client,
+        build_subtask_messages(request, subtask),
+        schema_model,
+        f"subtask_{subtask['id']}",
+        temperature,
+        SUBTASK_MAX_TOKENS,
+    )
+
+    try:
+        return schema_model.model_validate_json(content).model_dump()
     except ValueError as error:
         raise LLMResponseError(
-            f"Модель вернула JSON, не соответствующий схеме: {error}"
+            f"Подзадача «{subtask['title']}» вернула JSON, не соответствующий схеме: {error}"
         ) from error
+
+
+async def _analyze_decomposed(client: AsyncOpenAI, request: AnalyzeRequest, temperature: float) -> AnalyzeResult:
+    """Декомпозиция: три узких подзапроса вместо одной большой задачи, итог собирает код."""
+    # Подзапросы идут по очереди, а не параллельно: при лимите 5 запросов в минуту
+    # три одновременных запроса упираются в лимит чаще, чем три запроса с паузами,
+    # а один отклонённый запрос уже израсходовал часть лимита.
+    parts = []
+    for index, subtask in enumerate(SUBTASKS):
+        if index and settings.analyze_subtask_pause > 0:
+            await asyncio.sleep(settings.analyze_subtask_pause)
+        parts.append(await _analyze_subtask(client, request, subtask, temperature))
+
+    merged = merge_subtask_reports(list(parts))
+    try:
+        return AnalyzeResult.model_validate(merged)
+    except ValueError as error:
+        raise LLMResponseError(f"Собранный из подзадач отчёт не соответствует схеме: {error}") from error
+
+
+async def analyze_dialog_quality(request: AnalyzeRequest) -> AnalyzeResult:
+    """Отправляет диалог в LLM и возвращает проверенный отчёт о качестве."""
+    client = AsyncOpenAI(
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key,
+        timeout=settings.llm_timeout_seconds,
+    )
+
+    # Температура берётся из запроса, а если её не указали — из настроек.
+    temperature = request.temperature if request.temperature is not None else settings.llm_temperature
+
+    if settings.analyze_decompose:
+        try:
+            return await _analyze_decomposed(client, request, temperature)
+        except LLMResponseError as error:
+            logger.warning("декомпозиция не удалась (%s), повторяю запрос одним промптом", error)
+
+    return await _analyze_single(client, request, temperature)
